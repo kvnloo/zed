@@ -4714,10 +4714,12 @@ impl RenderedLine {
             return;
         }
 
+        let visible_y = Self::visible_y_range(window);
         for (rendered_range, color) in &self.code_chips {
             self.for_each_bounds_in_rendered_range(
                 &wrapped_line_segments,
                 rendered_range.clone(),
+                Some(&visible_y),
                 |bounds| {
                     // Kept to a hair since the layout reserves no padding and
                     // anything wider eats the gap to neighboring words
@@ -4759,10 +4761,12 @@ impl RenderedLine {
             return;
         }
 
+        let visible_y = Self::visible_y_range(window);
         for (source_range, color) in &self.highlights {
             self.for_each_bounds_in_source_range(
                 &wrapped_line_segments,
                 source_range.clone(),
+                Some(&visible_y),
                 |bounds| {
                     window.paint_quad(quad(
                         bounds,
@@ -4775,6 +4779,12 @@ impl RenderedLine {
                 },
             );
         }
+    }
+
+    /// Vertical extent of the content mask. Painting skips wrapped rows outside it.
+    fn visible_y_range(window: &Window) -> Range<Pixels> {
+        let mask = window.content_mask().bounds;
+        mask.top()..mask.bottom()
     }
 
     fn wrapped_line_segments(&self) -> SmallVec<[WrappedLineSegment; 1]> {
@@ -4805,6 +4815,7 @@ impl RenderedLine {
         &self,
         wrapped_line_segments: &[WrappedLineSegment],
         range: Range<usize>,
+        visible_y: Option<&Range<Pixels>>,
         f: impl FnMut(Bounds<Pixels>),
     ) {
         if range.start >= range.end {
@@ -4816,6 +4827,7 @@ impl RenderedLine {
         self.for_each_bounds_in_rendered_range(
             wrapped_line_segments,
             rendered_start..rendered_end,
+            visible_y,
             f,
         );
     }
@@ -4824,6 +4836,7 @@ impl RenderedLine {
         &self,
         wrapped_line_segments: &[WrappedLineSegment],
         rendered_range: Range<usize>,
+        visible_y: Option<&Range<Pixels>>,
         mut f: impl FnMut(Bounds<Pixels>),
     ) {
         let layout = &self.layout;
@@ -4833,7 +4846,7 @@ impl RenderedLine {
         let rendered_start = rendered_range.start;
         let rendered_end = rendered_range.end;
 
-        for wrapped_line_segment in wrapped_line_segments {
+        'segments: for wrapped_line_segment in wrapped_line_segments {
             if wrapped_line_segment.start >= rendered_end {
                 break;
             }
@@ -4864,7 +4877,13 @@ impl RenderedLine {
                 let selection_start = rendered_start.max(row_start);
                 let selection_end = rendered_end.min(row_end);
 
-                if selection_start < selection_end {
+                if visible_y.is_some_and(|visible_y| row_top >= visible_y.end) {
+                    break 'segments;
+                }
+                let row_is_visible =
+                    visible_y.is_none_or(|visible_y| row_top + line_height > visible_y.start);
+
+                if selection_start < selection_end && row_is_visible {
                     let alignment_offset = self.alignment_offset_for_segment(
                         line_bounds.size.width,
                         row_start_x,
@@ -5140,6 +5159,7 @@ impl RenderedText {
             line.for_each_bounds_in_source_range(
                 &wrapped_line_segments,
                 range.start.max(line_source_start)..range.end.min(line.source_end),
+                None,
                 |bounds| all_bounds.push(bounds),
             );
         }
@@ -6359,6 +6379,54 @@ mod tests {
                 ("four".to_string(), chip_background)
             ]
         );
+    }
+
+    #[gpui::test]
+    fn test_chip_bounds_skip_offscreen_rows_without_changing_visible_ones(cx: &mut TestAppContext) {
+        ensure_theme_initialized(cx);
+        let source = "word `code` ".repeat(2000);
+        let markdown = cx.new(|cx| Markdown::new(source.into(), None, None, cx));
+        cx.run_until_parked();
+        let style = MarkdownStyle {
+            inline_code: TextStyleRefinement {
+                background_color: Some(gpui::red()),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let rendered = render_markdown_entity_in_view(markdown, style, None, None, cx);
+        let line = rendered
+            .lines
+            .iter()
+            .find(|line| !line.code_chips.is_empty())
+            .expect("paragraph has code chips");
+        let segments = line.wrapped_line_segments();
+        let top = line.layout.bounds().top();
+        let visible_y = top..top + px(200.);
+
+        let bounds_with = |visible_y: Option<&Range<Pixels>>| {
+            let mut all = Vec::new();
+            for (range, _) in &line.code_chips {
+                line.for_each_bounds_in_rendered_range(
+                    &segments,
+                    range.clone(),
+                    visible_y,
+                    |bounds| all.push(bounds),
+                );
+            }
+            all
+        };
+        let all = bounds_with(None);
+        let visible = bounds_with(Some(&visible_y));
+        let expected = all
+            .iter()
+            .filter(|bounds| bounds.top() < visible_y.end && bounds.bottom() > visible_y.start)
+            .copied()
+            .collect::<Vec<_>>();
+
+        assert!(!visible.is_empty());
+        assert!(visible.len() < all.len() / 10);
+        assert_eq!(visible, expected);
     }
 
     #[gpui::test]
